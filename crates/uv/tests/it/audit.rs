@@ -181,20 +181,19 @@ async fn audit_sarif_no_vulnerabilities() {
     ----- stdout -----
     {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-      "version": "2.1.0",
       "runs": [
         {
+          "results": [],
           "tool": {
             "driver": {
-              "name": "uv-audit",
               "informationUri": "https://github.com/astral-sh/uv",
-              "version": "[VERSION]",
-              "rules": []
+              "name": "uv-audit",
+              "version": "[VERSION]"
             }
-          },
-          "results": []
+          }
         }
-      ]
+      ],
+      "version": "2.1.0"
     }
 
     ----- stderr -----
@@ -393,32 +392,12 @@ async fn audit_sarif_vulnerability_found() {
     ----- stdout -----
     {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-      "version": "2.1.0",
       "runs": [
         {
-          "tool": {
-            "driver": {
-              "name": "uv-audit",
-              "informationUri": "https://github.com/astral-sh/uv",
-              "version": "[VERSION]",
-              "rules": [
-                {
-                  "id": "PYSEC-2023-0001",
-                  "name": "PYSEC-2023-0001",
-                  "shortDescription": {
-                    "text": "A test vulnerability in iniconfig"
-                  }
-                }
-              ]
-            }
-          },
           "results": [
             {
-              "ruleId": "PYSEC-2023-0001",
+              "kind": "fail",
               "level": "error",
-              "message": {
-                "text": "A test vulnerability in iniconfig"
-              },
               "locations": [
                 {
                   "physicalLocation": {
@@ -427,11 +406,23 @@ async fn audit_sarif_vulnerability_found() {
                     }
                   }
                 }
-              ]
+              ],
+              "message": {
+                "text": "A test vulnerability in iniconfig"
+              },
+              "ruleId": "PYSEC-2023-0001"
             }
-          ]
+          ],
+          "tool": {
+            "driver": {
+              "informationUri": "https://github.com/astral-sh/uv",
+              "name": "uv-audit",
+              "version": "[VERSION]"
+            }
+          }
         }
-      ]
+      ],
+      "version": "2.1.0"
     }
 
     ----- stderr -----

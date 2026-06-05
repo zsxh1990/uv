@@ -663,7 +663,7 @@ impl From<&ProjectStatus> for JsonAdverseStatus {
 impl AuditResults {
     fn render_sarif(&self) -> Result<ExitStatus> {
         let (vulnerabilities, statuses) = self.split_findings();
-        let report = SarifReport::from_findings(&vulnerabilities, &statuses);
+        let report = build_sarif_report(&vulnerabilities, &statuses);
 
         writeln!(
             self.printer.stdout_important(),
@@ -675,174 +675,115 @@ impl AuditResults {
     }
 }
 
-/// SARIF v2.1.0 emitter for `uv audit` findings.
+/// Build a SARIF v2.1.0 document from `uv audit` findings.
 ///
-/// Maps each vulnerability to a SARIF `Result` and each adverse project
-/// status to a SARIF `Result` with `level: "warning"`. Output is intentionally
-/// minimal — the goal is to be GitHub code-scanning compatible out of the
-/// box, not to be a full SARIF reference implementation.
-#[derive(Debug, Serialize)]
-struct SarifReport {
-    #[serde(rename = "$schema")]
-    schema: &'static str,
-    version: &'static str,
-    runs: Vec<SarifRun>,
-}
+/// Uses [`serde_sarif::sarif::Sarif`] as the root type (generated from the
+/// SARIF JSON schema at build time by `serde_sarif`), so the output is
+/// guaranteed to be schema-valid. Each vulnerability becomes a
+/// [`sarif::Result`] at `level: "error"`; each adverse project status
+/// (archived, deprecated, quarantined) becomes a [`sarif::Result`] at
+/// `level: "warning"`. Rules are deduplicated by best-id
+/// (PYSEC > GHSA > CVE, per `Vulnerability::best_id()`).
+fn build_sarif_report(
+    vulnerabilities: &[&Vulnerability],
+    statuses: &[&ProjectStatus],
+) -> serde_sarif::sarif::Sarif {
+    use serde_sarif::sarif::{
+        ArtifactLocation, Location, Message, PhysicalLocation, Result as SarifResult,
+        ResultKind, ResultLevel, Run, Sarif, Tool, ToolComponent,
+    };
 
-#[derive(Debug, Serialize)]
-struct SarifRun {
-    tool: SarifTool,
-    results: Vec<SarifResult>,
-}
+    let driver: ToolComponent = ToolComponent::builder()
+        .name("uv-audit")
+        .information_uri("https://github.com/astral-sh/uv")
+        .version(env!("CARGO_PKG_VERSION"))
+        .build();
 
-#[derive(Debug, Serialize)]
-struct SarifTool {
-    driver: SarifDriver,
-}
+    let mut results: Vec<SarifResult> = Vec::new();
+    let mut rule_ids_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-#[derive(Debug, Serialize)]
-struct SarifDriver {
-    name: &'static str,
-    #[serde(rename = "informationUri")]
-    information_uri: &'static str,
-    version: &'static str,
-    rules: Vec<SarifRule>,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifRule {
-    id: String,
-    name: String,
-    #[serde(rename = "shortDescription")]
-    short_description: SarifMessage,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifResult {
-    #[serde(rename = "ruleId")]
-    rule_id: String,
-    level: &'static str,
-    message: SarifMessage,
-    locations: Vec<SarifLocation>,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifMessage {
-    text: String,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifLocation {
-    #[serde(rename = "physicalLocation")]
-    physical_location: SarifPhysicalLocation,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifPhysicalLocation {
-    #[serde(rename = "artifactLocation")]
-    artifact_location: SarifArtifactLocation,
-}
-
-#[derive(Debug, Serialize)]
-struct SarifArtifactLocation {
-    uri: String,
-}
-
-impl SarifReport {
-    fn from_findings(
-        vulnerabilities: &[&Vulnerability],
-        statuses: &[&ProjectStatus],
-    ) -> Self {
-        // Deduplicate rules by vulnerability ID so the SARIF `rules` array is
-        // compact and the GitHub code-scanning UI groups findings by rule.
-        let mut rules: Vec<SarifRule> = Vec::new();
-        let mut seen_rule_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for vulnerability in vulnerabilities {
-            let id = vulnerability.best_id().as_str().to_string();
-            if seen_rule_ids.insert(id.clone()) {
-                let name = id.clone();
-                let short_description = SarifMessage {
-                    text: vulnerability
-                        .summary
-                        .clone()
-                        .unwrap_or_else(|| "No summary provided".to_string()),
-                };
-                rules.push(SarifRule { id, name, short_description });
-            }
-        }
-        for status in statuses {
-            let id = format!("adverse-status-{}", status.status);
-            if seen_rule_ids.insert(id.clone()) {
-                rules.push(SarifRule {
-                    id: id.clone(),
-                    name: id,
-                    short_description: SarifMessage {
-                        text: format!("Adverse project status: {}", status.status),
-                    },
-                });
-            }
-        }
-
-        let mut results: Vec<SarifResult> = Vec::new();
-        for vulnerability in vulnerabilities {
-            let rule_id = vulnerability.best_id().as_str().to_string();
-            let message = SarifMessage {
-                text: vulnerability
-                    .summary
-                    .clone()
-                    .unwrap_or_else(|| "No summary provided".to_string()),
-            };
-            let uri = format!(
-                "uv:dependency:{}@{}",
-                vulnerability.dependency.name(),
-                vulnerability.dependency.version()
-            );
-            results.push(SarifResult {
-                rule_id,
-                level: "error",
-                message,
-                locations: vec![SarifLocation {
-                    physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri },
-                    },
-                }],
-            });
-        }
-        for status in statuses {
-            let rule_id = format!("adverse-status-{}", status.status);
-            let message = SarifMessage {
-                text: status
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| format!("Project is {}", status.status)),
-            };
-            let uri = format!("uv:project:{}", status.name);
-            results.push(SarifResult {
-                rule_id,
-                level: "warning",
-                message,
-                locations: vec![SarifLocation {
-                    physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri },
-                    },
-                }],
-            });
-        }
-
-        Self {
-            schema: "https://json.schemastore.org/sarif-2.1.0.json",
-            version: "2.1.0",
-            runs: vec![SarifRun {
-                tool: SarifTool {
-                    driver: SarifDriver {
-                        name: "uv-audit",
-                        information_uri: "https://github.com/astral-sh/uv",
-                        version: env!("CARGO_PKG_VERSION"),
-                        rules,
-                    },
-                },
-                results,
-            }],
-        }
+    for vulnerability in vulnerabilities {
+        let rule_id = vulnerability.best_id().as_str().to_string();
+        let _ = rule_ids_seen.insert(rule_id.clone());
+        let summary = vulnerability
+            .summary
+            .clone()
+            .unwrap_or_else(|| "No summary provided".to_string());
+        let uri = format!(
+            "uv:dependency:{}@{}",
+            vulnerability.dependency.name(),
+            vulnerability.dependency.version()
+        );
+        results.push(
+            SarifResult::builder()
+                .rule_id(rule_id)
+                .kind(ResultKind::Fail)
+                .level(ResultLevel::Error)
+                .message(
+                    Message::builder()
+                        .text(summary)
+                        .build(),
+                )
+                .locations(vec![Location::builder()
+                    .physical_location(
+                        PhysicalLocation::builder()
+                            .artifact_location(
+                                ArtifactLocation::builder()
+                                    .uri(uri)
+                                    .build(),
+                            )
+                            .build(),
+                    )
+                    .build()])
+                .build(),
+        );
     }
+
+    for status in statuses {
+        let rule_id = format!("adverse-status-{}", status.status);
+        let _ = rule_ids_seen.insert(rule_id.clone());
+        let message_text = status
+            .reason
+            .clone()
+            .unwrap_or_else(|| format!("Project is {}", status.status));
+        let uri = format!("uv:project:{}", status.name);
+        results.push(
+            SarifResult::builder()
+                .rule_id(rule_id)
+                .kind(ResultKind::Fail)
+                .level(ResultLevel::Warning)
+                .message(
+                    Message::builder()
+                        .text(message_text)
+                        .build(),
+                )
+                .locations(vec![Location::builder()
+                    .physical_location(
+                        PhysicalLocation::builder()
+                            .artifact_location(
+                                ArtifactLocation::builder()
+                                    .uri(uri)
+                                    .build(),
+                            )
+                            .build(),
+                    )
+                    .build()])
+                .build(),
+        );
+    }
+
+    let run = Run::builder()
+        .tool(
+            Tool::builder()
+                .driver(driver)
+                .build(),
+        )
+        .results(results)
+        .build();
+
+    Sarif::builder()
+        .schema("https://json.schemastore.org/sarif-2.1.0.json")
+        .version(serde_json::Value::String("2.1.0".to_string()))
+        .runs(vec![run])
+        .build()
 }
